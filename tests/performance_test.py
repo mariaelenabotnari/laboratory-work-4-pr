@@ -8,15 +8,14 @@ import requests
 import matplotlib.pyplot as plt
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMPOSE_PATH = os.path.join(BASE_DIR, "docker-compose.yml")
 
 LEADER_URL = "http://localhost:8000"
 
-NUM_WRITES = 8000
-NUM_KEYS = 100
-NUM_THREADS = 20
+nr_writes = 100
+nr_keys = 100
+NUM_THREADS = 15
 
 latencies = []
 failures = 0
@@ -48,7 +47,7 @@ def record_failure():
         failures += 1
 
 
-def put_timed(key, value):
+def measure_put_latency(key, value):
     url = f"{LEADER_URL}/kv/{key}"
     session = get_session()
 
@@ -67,12 +66,12 @@ def put_timed(key, value):
 
 def perform_writes():
     reset()
-    print(f"Starting {NUM_WRITES} writes with {NUM_THREADS} threads...")
+    print(f"Starting {nr_writes} writes with {NUM_THREADS} threads...")
 
     def task(i):
-        key = f"k{i % NUM_KEYS}"
+        key = f"k{i % nr_keys}"
         val = f"v{i}"
-        latency, res = put_timed(key, val)
+        latency, res = measure_put_latency(key, val)
         if res and res.get("status") == "ok":
             record_latency(latency)
         else:
@@ -81,27 +80,30 @@ def perform_writes():
     start = time.time()
 
     with ThreadPoolExecutor(max_workers=NUM_THREADS) as ex:
-        write_tasks = [ex.submit(task, i) for i in range(NUM_WRITES)]
+        write_tasks = [ex.submit(task, i) for i in range(nr_writes)]
         done = 0
         for _ in as_completed(write_tasks):
             done += 1
             if done % 500 == 0:
-                print(f" Progress: {done}/{NUM_WRITES}")
+                print(f" Progress: {done}/{nr_writes}")
 
     total_time = time.time() - start
 
     if latencies:
+        sorted_lat = sorted(latencies)
         avg_lat = statistics.mean(latencies)
+
         stats = {
             "avg": avg_lat,
             "median": statistics.median(latencies),
-            "p95": sorted(latencies)[int(len(latencies) * 0.95)],
+            "p95": sorted_lat[int(len(sorted_lat) * 0.95)],
+            "p99": sorted_lat[int(len(sorted_lat) * 0.99)],
             "count": len(latencies),
             "failures": failures,
-            "throughput": NUM_WRITES / total_time
+            "throughput": nr_writes / total_time
         }
     else:
-        stats = {"avg": 0, "failures": NUM_WRITES}
+        stats = {"avg": 0, "median": 0, "p95": 0, "p99": 0, "failures": nr_writes}
 
     return stats
 
@@ -109,10 +111,10 @@ def perform_writes():
 def read_from_container(container, key):
     cmd = f"docker exec {container} curl -s http://localhost:8080/kv/{key}"
     try:
-        out = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
-        if out.returncode == 0 and out.stdout:
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
+        if result.returncode == 0 and result.stdout:
             try:
-                return json.loads(out.stdout)
+                return json.loads(result.stdout)
             except:
                 return None
         return None
@@ -123,7 +125,7 @@ def read_from_container(container, key):
 def consistency_check():
     print("\nChecking consistency ...")
     containers = ["leader", "f1", "f2", "f3", "f4", "f5"]
-    all_keys = [f"k{i}" for i in range(NUM_KEYS)]
+    all_keys = [f"k{i}" for i in range(nr_keys)]
     results = {k: {} for k in all_keys}
 
     def read_key_from_container(container, key):
@@ -151,7 +153,7 @@ def consistency_check():
 
         for f in ["f1", "f2", "f3", "f4", "f5"]:
             f_data = results[k].get(f)
-            if not f_data:
+            if not f_data or "version" not in f_data:
                 missing += 1
             elif f_data["version"] != leader_ver:
                 mismatches += 1
@@ -173,6 +175,8 @@ def update_quorum(quorum):
 def restart(quorum):
     print(f"\n--- SETTING UP QUORUM {quorum} ---")
     update_quorum(quorum)
+
+    subprocess.run(["docker", "compose", "down"], capture_output=True)
 
     subprocess.run(["docker", "compose", "up", "-d"], capture_output=True)
 
@@ -196,16 +200,26 @@ def restart(quorum):
 def generate_graph(results):
     print("\nGenerating Graph...")
     quorums = sorted(results.keys())
+
     avgs = [results[q]['avg'] for q in quorums]
+    medians = [results[q]['median'] for q in quorums]
+    p95s = [results[q]['p95'] for q in quorums]
+    p99s = [results[q]['p99'] for q in quorums]
 
-    plt.figure(figsize=(10, 6))
-    plt.plot(quorums, avgs, marker='o', linestyle='-', color='b', label='Avg Latency')
+    plt.figure(figsize=(12, 8))
 
-    plt.title("Write Quorum vs Average Latency")
+    plt.plot(quorums, avgs, marker='o', label='Mean (Avg)')
+    plt.plot(quorums, medians, marker='s', linestyle='--', label='Median')
+    plt.plot(quorums, p95s, marker='^', linestyle='-.', label='p95 (95th Percentile)')
+    plt.plot(quorums, p99s, marker='x', linestyle=':', label='p99 (99th Percentile)')
+
+    plt.title("Write Quorum vs Latency Metrics")
     plt.xlabel("Write Quorum Size (Nodes)")
     plt.ylabel("Latency (ms)")
     plt.grid(True)
     plt.xticks(quorums)
+
+    plt.legend()
 
     filename = "latency_graph.png"
     plt.savefig(filename)

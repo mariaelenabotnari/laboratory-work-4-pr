@@ -7,18 +7,18 @@ from typing import Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 ROLE = os.getenv("ROLE", "follower").lower()
 PORT = int(os.getenv("PORT", "8080"))
 
-WRITE_QUORUM = int(os.getenv("WRITE_QUORUM", "1"))
-MIN_DELAY_MS = float(os.getenv("MIN_DELAY_MS", "0.1"))
-MAX_DELAY_MS = float(os.getenv("MAX_DELAY_MS", "1.0"))
+write_quorum = int(os.getenv("WRITE_QUORUM", "1"))
+min_delay = float(os.getenv("MIN_DELAY_MS", "0.1"))
+max_delay = float(os.getenv("MAX_DELAY_MS", "1.0"))
 
-FOLLOWER_URLS_ENV = os.getenv("FOLLOWER_URLS", "")
-FOLLOWER_URLS = [url.strip() for url in FOLLOWER_URLS_ENV.split(",") if url.strip()]
+follower_urls_env = os.getenv("FOLLOWER_URLS", "")
+follower_urls = [url.strip() for url in follower_urls_env.split(",") if url.strip()]
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,8 +26,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("kvstore")
 
-log.info(f"ROLE = {ROLE}, PORT = {PORT}, QUORUM = {WRITE_QUORUM}")
-log.info(f"FOLLOWERS = {FOLLOWER_URLS}")
+log.info(f"ROLE = {ROLE}, PORT = {PORT}, QUORUM = {write_quorum}")
+log.info(f"FOLLOWERS = {follower_urls}")
 
 STORE: Dict[str, Dict[str, int]] = {}
 STORE_LOCK = threading.Lock()
@@ -42,7 +42,7 @@ app = FastAPI()
 
 
 def send_update_to_follower(url: str, key: str, value: Optional[str], version: int, delete_flag: bool):
-    delay = random.uniform(MIN_DELAY_MS, MAX_DELAY_MS) / 1000.0
+    delay = random.uniform(min_delay, max_delay) / 1000.0
     time.sleep(delay)
 
     try:
@@ -59,12 +59,12 @@ def send_update_to_follower(url: str, key: str, value: Optional[str], version: i
 
 
 def broadcast_and_wait(key: str, value: Optional[str], version: int, delete_flag: bool):
-    if not FOLLOWER_URLS:
+    if not follower_urls:
         return 0
 
     replication_tasks = [
         replication_pool.submit(send_update_to_follower, url, key, value, version, delete_flag)
-        for url in FOLLOWER_URLS
+        for url in follower_urls
     ]
 
     success = 0
@@ -72,7 +72,7 @@ def broadcast_and_wait(key: str, value: Optional[str], version: int, delete_flag
         try:
             if task.result():
                 success += 1
-                if success >= WRITE_QUORUM:
+                if success >= write_quorum:
                     return success
         except:
             pass
@@ -95,18 +95,18 @@ def get_key(key: str):
     }
 
 
+class PutBody(BaseModel):
+    value: str
+
+
 @app.put("/kv/{key}")
-async def put_key(key: str, request: Request):
+def put_key(key: str, body: PutBody):
     global CURRENT_VERSION
 
     if ROLE != "leader":
         raise HTTPException(status_code=403, detail="not leader")
 
-    body = await request.json()
-    if "value" not in body:
-        raise HTTPException(status_code=400, detail="missing value")
-
-    value = body["value"]
+    value = body.value
 
     with STORE_LOCK:
         CURRENT_VERSION += 1
@@ -115,7 +115,7 @@ async def put_key(key: str, request: Request):
 
     acks = broadcast_and_wait(key, value, version, delete_flag=False)
 
-    if acks >= WRITE_QUORUM:
+    if acks >= write_quorum:
         return {
             "status": "ok",
             "key": key,
@@ -126,7 +126,7 @@ async def put_key(key: str, request: Request):
     else:
         raise HTTPException(
             status_code=500,
-            detail=f"quorum failed: {acks}/{WRITE_QUORUM}"
+            detail=f"quorum failed: {acks}/{write_quorum}"
         )
 
 
@@ -147,7 +147,7 @@ def delete_key(key: str):
 
     acks = broadcast_and_wait(key, None, version, delete_flag=True)
 
-    if acks >= WRITE_QUORUM:
+    if acks >= write_quorum:
         return {
             "status": "ok",
             "key": key,
@@ -157,7 +157,7 @@ def delete_key(key: str):
     else:
         raise HTTPException(
             status_code=500,
-            detail=f"quorum failed: {acks}/{WRITE_QUORUM}"
+            detail=f"quorum failed: {acks}/{write_quorum}"
         )
 
 
